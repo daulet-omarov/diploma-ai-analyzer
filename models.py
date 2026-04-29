@@ -81,3 +81,17 @@ class PromotionCandidate(BaseModel):
 class PromotionResponse(BaseModel):
     board_id: int
     candidates: list[PromotionCandidate]
+
+
+class TimeEstimateRequest(BaseModel):
+    task_id: int
+
+
+class TimeEstimateResponse(BaseModel):
+    task_id: int
+    task_title: str
+    estimated_hours: float
+    estimated_label: str
+    explanation: str
+    confidence: str  # high | medium | low
+    source: str      # claude | algorithmic

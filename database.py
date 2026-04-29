@@ -279,6 +279,85 @@ def fetch_promotion_data(board_id: int) -> list[dict]:
         return [dict(r) for r in cur.fetchall()]
 
 
+def fetch_task_for_estimate(task_id: int) -> dict | None:
+    """Fetch task details needed for time estimation."""
+    with db_cursor() as cur:
+        cur.execute("""
+            SELECT
+                t.id, t.title, t.description,
+                t.time_spent, t.board_id,
+                s.code  AS status_code,
+                p.name  AS priority_name,
+                d.code  AS difficulty_code,
+                d.name  AS difficulty_name,
+                COALESCE(e.full_name, '') AS assignee_name
+            FROM tasks t
+            LEFT JOIN statuses    s ON s.id = t.status_id
+            LEFT JOIN priorities  p ON p.id = t.priority_id
+            LEFT JOIN difficulties d ON d.id = t.difficulty_id
+            LEFT JOIN employees   e ON e.user_id = t.developer_id
+            WHERE t.id = %s
+        """, (task_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def fetch_historical_estimates(board_id: int, difficulty_code: str | None, priority_name: str | None) -> dict:
+    """
+    Pull avg/median time_spent from completed tasks on the same board
+    with matching difficulty and priority (progressively relaxing filters).
+    """
+    with db_cursor() as cur:
+        # Exact match: same board + difficulty + priority
+        cur.execute("""
+            SELECT
+                ROUND(AVG(t.time_spent))    AS avg_hours,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.time_spent) AS median_hours,
+                COUNT(*)                    AS sample_count
+            FROM tasks t
+            JOIN statuses    s ON s.id = t.status_id
+            LEFT JOIN difficulties d ON d.id = t.difficulty_id
+            LEFT JOIN priorities   p ON p.id = t.priority_id
+            WHERE t.board_id = %s
+              AND s.code = 'done'
+              AND t.time_spent > 0
+              AND (%s IS NULL OR d.code = %s)
+              AND (%s IS NULL OR p.name = %s)
+        """, (board_id, difficulty_code, difficulty_code, priority_name, priority_name))
+        exact = dict(cur.fetchone() or {})
+
+        # Broad match: any done task on this board with time_spent
+        cur.execute("""
+            SELECT
+                ROUND(AVG(t.time_spent))    AS avg_hours,
+                PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.time_spent) AS median_hours,
+                COUNT(*)                    AS sample_count,
+                MIN(t.time_spent)           AS min_hours,
+                MAX(t.time_spent)           AS max_hours
+            FROM tasks t
+            JOIN statuses s ON s.id = t.status_id
+            WHERE t.board_id = %s AND s.code = 'done' AND t.time_spent > 0
+        """, (board_id,))
+        broad = dict(cur.fetchone() or {})
+
+        # Per-difficulty averages on this board
+        cur.execute("""
+            SELECT d.code AS difficulty_code, ROUND(AVG(t.time_spent)) AS avg_hours, COUNT(*) AS cnt
+            FROM tasks t
+            JOIN statuses    s ON s.id = t.status_id
+            JOIN difficulties d ON d.id = t.difficulty_id
+            WHERE t.board_id = %s AND s.code = 'done' AND t.time_spent > 0
+            GROUP BY d.code
+        """, (board_id,))
+        by_difficulty = [dict(r) for r in cur.fetchall()]
+
+        return {
+            "exact_match": exact,
+            "broad": broad,
+            "by_difficulty": by_difficulty,
+        }
+
+
 def fetch_board_analytics(board_id: int) -> dict:
     """Aggregate board-level stats for analytics."""
     with db_cursor() as cur:

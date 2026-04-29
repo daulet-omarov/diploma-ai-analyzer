@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 from models import (
     AssigneeRequest, AssigneeResponse, CandidateScore, BoardAnalyticsResponse,
     BurnoutAlert, BurnoutResponse, PromotionCandidate, PromotionResponse, PromotionScores,
+    TimeEstimateRequest, TimeEstimateResponse,
 )
 from database import (
     fetch_board_members,
@@ -18,8 +19,10 @@ from database import (
     fetch_tester_stats,
     fetch_burnout_data,
     fetch_promotion_data,
+    fetch_task_for_estimate,
+    fetch_historical_estimates,
 )
-from ai_service import analyze_best_assignee, analyze_board, analyze_burnout, analyze_promotion
+from ai_service import analyze_best_assignee, analyze_board, analyze_burnout, analyze_promotion, analyze_time_estimate
 
 load_dotenv()
 
@@ -259,3 +262,28 @@ def promotion_candidates(board_id: int):
     ]
 
     return PromotionResponse(board_id=board_id, candidates=candidates)
+
+
+@app.post("/ai/estimate-time", response_model=TimeEstimateResponse)
+def estimate_time(req: TimeEstimateRequest):
+    task = fetch_task_for_estimate(req.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail=f"Task {req.task_id} not found")
+
+    historical = fetch_historical_estimates(
+        board_id=task["board_id"],
+        difficulty_code=task.get("difficulty_code"),
+        priority_name=task.get("priority_name"),
+    )
+
+    result = analyze_time_estimate(task, historical)
+
+    return TimeEstimateResponse(
+        task_id=req.task_id,
+        task_title=task.get("title", ""),
+        estimated_hours=result["estimated_hours"],
+        estimated_label=result["estimated_label"],
+        explanation=result["explanation"],
+        confidence=result.get("confidence", "medium"),
+        source=result.get("source", "algorithmic"),
+    )

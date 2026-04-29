@@ -467,6 +467,135 @@ Return ONLY:
 
 # ── Promotion analysis ───────────────────────────────────────────────────────
 
+def analyze_time_estimate(task_data: dict, historical: dict) -> dict:
+    """
+    Estimate task completion time using Claude API with algorithmic fallback.
+    Returns: { estimated_hours, estimated_label, explanation, confidence, source }
+    """
+    def _label(hours: float) -> str:
+        if hours <= 1:   return "Quick fix"
+        if hours <= 2:   return "~2 hours"
+        if hours <= 4:   return "Half day"
+        if hours <= 6:   return "~6 hours"
+        if hours <= 8:   return "Full day"
+        if hours <= 12:  return "1.5 days"
+        if hours <= 16:  return "2 days"
+        if hours <= 24:  return "3 days"
+        return f"{round(hours / 8)} days"
+
+    def _algorithmic() -> dict:
+        difficulty = (task_data.get("difficulty_code") or "medium").lower()
+        priority   = (task_data.get("priority_name") or "medium").lower()
+
+        # Base hours by difficulty
+        base = {"easy": 2.0, "medium": 6.0, "hard": 14.0}.get(difficulty, 6.0)
+
+        # Priority multiplier
+        prio_mult = {"low": 0.85, "medium": 1.0, "high": 1.15}.get(priority, 1.0)
+
+        # Blend with historical data if available
+        exact  = historical.get("exact_match", {})
+        broad  = historical.get("broad", {})
+
+        exact_med  = float(str(exact.get("median_hours") or 0))
+        broad_med  = float(str(broad.get("median_hours") or 0))
+        exact_cnt  = int(exact.get("sample_count") or 0)
+        broad_cnt  = int(broad.get("sample_count") or 0)
+
+        if exact_cnt >= 3:
+            estimated = 0.4 * base * prio_mult + 0.6 * exact_med
+            confidence = "high"
+            basis = f"based on {exact_cnt} similar completed tasks on this board"
+        elif broad_cnt >= 5:
+            estimated = 0.6 * base * prio_mult + 0.4 * broad_med
+            confidence = "medium"
+            basis = f"based on {broad_cnt} completed tasks on this board (broad match)"
+        else:
+            estimated = base * prio_mult
+            confidence = "low"
+            basis = "based on task difficulty and priority (no sufficient history)"
+
+        estimated = max(1.0, round(estimated, 1))
+        label = _label(estimated)
+
+        difficulty_note = {"easy": "low complexity", "medium": "moderate complexity", "hard": "high complexity"}.get(difficulty, "")
+        return {
+            "estimated_hours": estimated,
+            "estimated_label": label,
+            "explanation": (
+                f"{label} estimate ({difficulty_note}, {priority} priority), {basis}. "
+                f"{'Historical median: ' + str(round(exact_med, 1)) + 'h. ' if exact_cnt >= 3 else ''}"
+                f"Adjust if the task scope changes significantly."
+            ),
+            "confidence": confidence,
+            "source": "algorithmic",
+        }
+
+    # Normalize Decimal values
+    def _norm(v):
+        if hasattr(v, '__round__') and not isinstance(v, (int, float, bool)):
+            return float(str(v))
+        return v
+
+    clean_task = {k: _norm(v) for k, v in task_data.items()}
+    clean_hist = {
+        "exact_match": {k: _norm(v) for k, v in historical.get("exact_match", {}).items()},
+        "broad":       {k: _norm(v) for k, v in historical.get("broad", {}).items()},
+        "by_difficulty": [
+            {k: _norm(v) for k, v in row.items()}
+            for row in historical.get("by_difficulty", [])
+        ],
+    }
+
+    system_prompt = (
+        "You are an AI software task estimation specialist. "
+        "Estimate task completion time based on real historical data from the team. "
+        "Respond with valid JSON only — no markdown, no extra text."
+    )
+    user_prompt = f"""Estimate how many hours this task will take.
+
+TASK:
+{json.dumps(clean_task, indent=2, ensure_ascii=False)}
+
+HISTORICAL DATA from this board (completed tasks with time_spent recorded):
+{json.dumps(clean_hist, indent=2, ensure_ascii=False)}
+
+Rules:
+- Use historical median as the primary anchor if sample_count >= 3
+- Adjust for difficulty: easy ×0.7, medium ×1.0, hard ×1.6
+- Adjust for priority: high priority often means more scope
+- estimated_hours must be a positive number (min 1)
+- confidence: "high" if exact_match.sample_count >= 3, "medium" if broad.sample_count >= 5, else "low"
+
+Return ONLY:
+{{
+  "estimated_hours": <number>,
+  "estimated_label": "<Quick fix|~2 hours|Half day|~6 hours|Full day|1.5 days|2 days|3 days>",
+  "explanation": "<2 sentences explaining the estimate>",
+  "confidence": "high"|"medium"|"low"
+}}"""
+
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-6",
+            max_tokens=500,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+        )
+        raw = response.content[0].text.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+        result = json.loads(raw)
+        result["source"] = "claude"
+        result["estimated_hours"] = max(1.0, float(result.get("estimated_hours", 4)))
+        return result
+    except Exception as e:
+        logger.warning(f"Claude API unavailable ({e}), using algorithmic time estimate")
+        return _algorithmic()
+
+
 def analyze_promotion(members_data: list[dict]) -> list[dict]:
     """
     Score members for promotion readiness from real DB data.
